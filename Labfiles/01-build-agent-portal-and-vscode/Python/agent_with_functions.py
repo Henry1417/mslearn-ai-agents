@@ -1,9 +1,11 @@
 import os
+from dotenv import load_dotenv
 from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
 import base64
 from pathlib import Path
 
+load_dotenv()
 
 def save_image(image_data, filename):
     """Save base64 image data to a file."""
@@ -11,6 +13,7 @@ def save_image(image_data, filename):
     output_dir.mkdir(exist_ok=True)
     
     filepath = output_dir / filename
+    print(f"filepath: {filepath}")
     
     # Decode and save the image
     image_bytes = base64.b64decode(image_data)
@@ -20,10 +23,24 @@ def save_image(image_data, filename):
     return str(filepath)
 
 
+def save_container_file(openai_client, container_id, file_id, filename):
+    """Download a container file (for example, chart PNG from code interpreter)."""
+    output_dir = Path("agent_outputs")
+    output_dir.mkdir(exist_ok=True)
+
+    filepath = output_dir / filename
+    file_content = openai_client.containers.files.content.retrieve(
+        file_id=file_id,
+        container_id=container_id
+    )
+    file_content.write_to_file(filepath)
+    return str(filepath)
+
+
 def main():
     # Initialize the project client
     project_endpoint = os.environ.get("PROJECT_ENDPOINT")
-    agent_name = os.environ.get("AGENT_NAME", "it-support-agent")
+    agent_name = os.environ.get("AGENT_NAME", "main-agent")
     
     if not project_endpoint:
         print("Error: PROJECT_ENDPOINT environment variable not set")
@@ -76,33 +93,47 @@ def main():
         print("\n[Agent is thinking...]")
         response = openai_client.responses.create(
             conversation=conversation.id,
-            extra_body={"agent": {"name": agent.name, "type": "agent_reference"}},
+            extra_body={"agent_reference": {"name": agent.name, "type": "agent_reference"}},
             input=""
         )
-        
-        # Display response
+
         if hasattr(response, 'output_text') and response.output_text:
             print(f"\nAgent: {response.output_text}\n")
-        elif hasattr(response, 'output') and response.output:
-            # Extract text from output items
+
+        # Always inspect structured output too (code interpreter charts usually arrive here)
+        if hasattr(response, 'output') and response.output:
             image_count = 0
             for item in response.output:
-                if hasattr(item, 'text') and item.text:
-                    print(f"\nAgent: {item.text}\n")
-                elif hasattr(item, 'type'):
-                    # Handle other output types like images from code interpreter
-                    if item.type == 'image':
-                        image_count += 1
-                        filename = f"chart_{image_count}.png"
-                        
-                        # Download and save the image
-                        if hasattr(item, 'image') and hasattr(item.image, 'data'):
-                            filepath = save_image(item.image.data, filename)
-                            print(f"\n[Agent generated a chart - saved to: {filepath}]")
-                        else:
-                            print(f"\n[Agent generated an image]")
-                    elif item.type == 'file':
-                        print(f"\n[Agent created a file]")
+                if not hasattr(item, 'type'):
+                    continue
+
+                if item.type == 'message' and hasattr(item, 'content'):
+                    for content in item.content:
+                        if hasattr(content, 'annotations') and content.annotations:
+                            for annotation in content.annotations:
+                                if getattr(annotation, 'type', None) == 'container_file_citation':
+                                    image_count += 1
+                                    filename = getattr(annotation, 'filename', None) or f"chart_{image_count}.png"
+                                    filepath = save_container_file(
+                                        openai_client=openai_client,
+                                        container_id=annotation.container_id,
+                                        file_id=annotation.file_id,
+                                        filename=filename
+                                    )
+                                    print(f"[Agent generated a chart - saved to: {filepath}]")
+
+                elif item.type == 'image':
+                    image_count += 1
+                    filename = f"chart_{image_count}.png"
+
+                    # Handle direct base64 image payloads
+                    if hasattr(item, 'image') and hasattr(item.image, 'data'):
+                        filepath = save_image(item.image.data, filename)
+                        print(f"\n[Agent generated an image - saved to: {filepath}]")
+                    else:
+                        print(f"\n[Agent generated an image]")
+                elif item.type == 'file':
+                    print(f"\n[Agent created a file]")
 
 
 if __name__ == "__main__":
